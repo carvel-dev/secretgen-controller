@@ -73,6 +73,31 @@ func TestTokenCachingAndExpiration(t *testing.T) {
 				assert.Equal(t, tr.Status.Token, "foo", "unexpected token")
 			},
 		},
+		{
+			name: "token review fails, valid token is served from cache",
+			exp:  time.Hour * 2,
+			f: func(t *testing.T, s *suite) {
+				s.mgr.reviewToken = (&fakeTokenReviewer{err: fmt.Errorf("forbidden")}).reviewToken
+
+				_, err := s.mgr.GetServiceAccountToken(context.Background(), "a", "b", getTokenRequest())
+
+				assert.NoErrorf(t, err, "unexpected error getting token")
+				assert.Equal(t, s.getter.count, 1, "expected token to be served from cache, call count was %d", s.getter.count)
+			},
+		},
+		{
+			name: "token review fails, token past half of its lifetime is rotated",
+			exp:  time.Hour * 2,
+			f: func(t *testing.T, s *suite) {
+				s.clock.SetTime(s.clock.Now().Add(time.Hour + time.Minute))
+				s.mgr.reviewToken = (&fakeTokenReviewer{err: fmt.Errorf("forbidden")}).reviewToken
+
+				_, err := s.mgr.GetServiceAccountToken(context.Background(), "a", "b", getTokenRequest())
+
+				assert.NoErrorf(t, err, "unexpected error getting token")
+				assert.Equal(t, s.getter.count, 2, "expected token to be refreshed, call count was %d", s.getter.count)
+			},
+		},
 	}
 
 	for _, c := range testCases {
