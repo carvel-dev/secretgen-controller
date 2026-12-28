@@ -279,12 +279,19 @@ func (r *SecretTemplateReconciler) resolveInputResources(ctx context.Context, se
 
 		key := types.NamespacedName{Namespace: secretTemplate.Namespace, Name: unstructuredResource.GetName()}
 
-		if err := inputResourceclient.Get(ctx, key, &unstructuredResource); err != nil {
-			if errors.IsUnauthorized(err) {
-				// The cached ServiceAccount token was rejected (for example the
-				// ServiceAccount was recreated). Drop it so the retry mints a new one.
-				r.invalidateServiceAccountToken(secretTemplate)
+		err = inputResourceclient.Get(ctx, key, &unstructuredResource)
+		if errors.IsUnauthorized(err) && secretTemplate.Spec.ServiceAccountName != "" {
+			// The cached token was rejected, e.g. because the ServiceAccount was
+			// recreated. Retry once with a new token, so that a replaceable token
+			// is not reported as a failed reconcile.
+			r.invalidateServiceAccountToken(secretTemplate)
+			inputResourceclient, err = r.clientForSecretTemplate(ctx, secretTemplate)
+			if err != nil {
+				return nil, fmt.Errorf("unable to load client for reading input resources: %w", err)
 			}
+			err = inputResourceclient.Get(ctx, key, &unstructuredResource)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("cannot fetch input resource %s: %w", unstructuredResource.GetName(), err)
 		}
 
@@ -296,9 +303,6 @@ func (r *SecretTemplateReconciler) resolveInputResources(ctx context.Context, se
 }
 
 func (r *SecretTemplateReconciler) invalidateServiceAccountToken(secretTemplate *sg2v1alpha1.SecretTemplate) {
-	if secretTemplate.Spec.ServiceAccountName == "" {
-		return
-	}
 	if inv, ok := r.saLoader.(tokenInvalidator); ok {
 		inv.InvalidateToken(secretTemplate.Spec.ServiceAccountName, secretTemplate.Namespace)
 	}

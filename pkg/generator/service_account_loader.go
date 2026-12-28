@@ -33,6 +33,11 @@ type ServiceAccountLoader struct {
 	tokenManager TokenManager
 }
 
+var (
+	_ ClientLoader     = &ServiceAccountLoader{}
+	_ tokenInvalidator = &ServiceAccountLoader{}
+)
+
 // NewServiceAccountLoader creates a new ServiceAccountLoader
 func NewServiceAccountLoader(manager TokenManager) *ServiceAccountLoader {
 	return &ServiceAccountLoader{manager}

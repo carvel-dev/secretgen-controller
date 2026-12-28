@@ -38,7 +38,10 @@ const (
 	minRemainingLifetime = 2 * time.Minute
 )
 
-var _ generator.TokenManager = &Manager{}
+var (
+	_ generator.TokenManager     = &Manager{}
+	_ generator.TokenInvalidator = &Manager{}
+)
 
 // NewManager returns a new token manager.
 func NewManager(c clientset.Interface, log logr.Logger) *Manager {
