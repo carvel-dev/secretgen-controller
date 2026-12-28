@@ -15,6 +15,7 @@ import (
 	"carvel.dev/secretgen-controller/pkg/reconciler"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -30,9 +31,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
-const (
-	syncPeriod = 30 * time.Second
-)
+// DefaultSecretTemplateSyncPeriod is how often a SecretTemplate that reads
+// its inputs with a ServiceAccount is reconciled when no sync period is set.
+const DefaultSecretTemplateSyncPeriod = 30 * time.Second
 
 // ClientLoader allows Kubernetes Clients to be loaded from a Service Account.
 type ClientLoader interface {
@@ -46,19 +47,50 @@ type Tracker interface {
 	GetTracking(tracked types.NamespacedName) []types.NamespacedName
 }
 
+// tokenInvalidator is implemented by ClientLoaders that cache ServiceAccount tokens.
+type tokenInvalidator interface {
+	InvalidateToken(saName, saNamespace string)
+}
+
 // SecretTemplateReconciler watches for SecretTemplate Resources and generates a new secret from a set of input resources.
 type SecretTemplateReconciler struct {
 	client        client.Client
 	saLoader      ClientLoader
 	secretTracker Tracker
 	log           logr.Logger
+	syncPeriod    time.Duration
+}
+
+// SecretTemplateReconcilerOpt configures optional SecretTemplateReconciler settings.
+type SecretTemplateReconcilerOpt func(*SecretTemplateReconciler)
+
+// WithSyncPeriod sets how often SecretTemplates that read their inputs with a
+// ServiceAccount are reconciled. Those inputs are not watched, so this period
+// bounds how long a change to them takes to reach the generated Secret.
+// Values <= 0 keep DefaultSecretTemplateSyncPeriod.
+func WithSyncPeriod(d time.Duration) SecretTemplateReconcilerOpt {
+	return func(r *SecretTemplateReconciler) {
+		if d > 0 {
+			r.syncPeriod = d
+		}
+	}
 }
 
 var _ reconcile.Reconciler = &SecretTemplateReconciler{}
 
 // NewSecretTemplateReconciler create a new SecretTemplate Reconciler
-func NewSecretTemplateReconciler(client client.Client, loader ClientLoader, secretTracker Tracker, log logr.Logger) *SecretTemplateReconciler {
-	return &SecretTemplateReconciler{client, loader, secretTracker, log}
+func NewSecretTemplateReconciler(client client.Client, loader ClientLoader, secretTracker Tracker, log logr.Logger, opts ...SecretTemplateReconcilerOpt) *SecretTemplateReconciler {
+	r := &SecretTemplateReconciler{
+		client:        client,
+		saLoader:      loader,
+		secretTracker: secretTracker,
+		log:           log,
+		syncPeriod:    DefaultSecretTemplateSyncPeriod,
+	}
+	for _, opt := range opts {
+		opt(r)
+	}
+	return r
 }
 
 // AttachWatches adds starts watches this reconciler requires.
@@ -145,6 +177,15 @@ func (r *SecretTemplateReconciler) reconcile(ctx context.Context, secretTemplate
 	}
 
 	if _, err = controllerutil.CreateOrUpdate(ctx, r.client, &secret, func() error {
+		// CreateOrUpdate sends an Update whenever the mutated object differs
+		// from the stored one. Setting the template's raw output always differed
+		// (stringData is never returned by the API server and an empty type is
+		// stored as Opaque), so an unchanged Secret was updated on every
+		// reconcile. Leave it as read when the stored content already matches.
+		if secret.ResourceVersion != "" && secretMatchesTemplate(&secret, &evaluatedTemplateSecret) {
+			return controllerutil.SetControllerReference(secretTemplate, &secret, scheme.Scheme)
+		}
+
 		secret.Data = evaluatedTemplateSecret.Data
 		secret.StringData = evaluatedTemplateSecret.StringData
 		secret.ObjectMeta.Annotations = evaluatedTemplateSecret.Annotations
@@ -162,7 +203,7 @@ func (r *SecretTemplateReconciler) reconcile(ctx context.Context, secretTemplate
 
 	// If not tracking input resources, periodically requeue
 	if !shouldTrackInputResources(secretTemplate) {
-		return reconcile.Result{RequeueAfter: syncPeriod}, nil
+		return reconcile.Result{RequeueAfter: r.syncPeriod}, nil
 	}
 
 	return reconcile.Result{}, nil
@@ -172,6 +213,14 @@ func (r *SecretTemplateReconciler) updateStatus(ctx context.Context, secretTempl
 	existingSecretTemplate := sg2v1alpha1.SecretTemplate{}
 	if err := r.client.Get(ctx, types.NamespacedName{Namespace: secretTemplate.Namespace, Name: secretTemplate.Name}, &existingSecretTemplate); err != nil {
 		return fmt.Errorf("fetching secretTemplate: %w", err)
+	}
+
+	// Status is rebuilt on every reconcile and is usually unchanged. The API
+	// server still processes and audits an Update that changes nothing, so
+	// skip it. GenericStatus has no timestamps, and DeepEqual is insensitive
+	// to map ordering and to nil versus empty.
+	if equality.Semantic.DeepEqual(existingSecretTemplate.Status, secretTemplate.Status) {
+		return nil
 	}
 
 	existingSecretTemplate.Status = secretTemplate.Status
@@ -231,6 +280,11 @@ func (r *SecretTemplateReconciler) resolveInputResources(ctx context.Context, se
 		key := types.NamespacedName{Namespace: secretTemplate.Namespace, Name: unstructuredResource.GetName()}
 
 		if err := inputResourceclient.Get(ctx, key, &unstructuredResource); err != nil {
+			if errors.IsUnauthorized(err) {
+				// The cached ServiceAccount token was rejected (for example the
+				// ServiceAccount was recreated). Drop it so the retry mints a new one.
+				r.invalidateServiceAccountToken(secretTemplate)
+			}
 			return nil, fmt.Errorf("cannot fetch input resource %s: %w", unstructuredResource.GetName(), err)
 		}
 
@@ -239,6 +293,47 @@ func (r *SecretTemplateReconciler) resolveInputResources(ctx context.Context, se
 	}
 
 	return resolvedInputResources, nil
+}
+
+func (r *SecretTemplateReconciler) invalidateServiceAccountToken(secretTemplate *sg2v1alpha1.SecretTemplate) {
+	if secretTemplate.Spec.ServiceAccountName == "" {
+		return
+	}
+	if inv, ok := r.saLoader.(tokenInvalidator); ok {
+		inv.InvalidateToken(secretTemplate.Spec.ServiceAccountName, secretTemplate.Namespace)
+	}
+}
+
+// secretMatchesTemplate reports whether a Secret read from the API server
+// already holds what the template evaluated to, once the API server's write
+// rules are applied: stringData is merged into data (stringData wins on
+// conflict) and an empty type is stored as Opaque. Map comparisons ignore
+// ordering and treat nil and empty as equal.
+func secretMatchesTemplate(existing *corev1.Secret, desired *corev1.Secret) bool {
+	if len(existing.StringData) > 0 {
+		// Never set on an object read from the API server.
+		return false
+	}
+
+	desiredType := desired.Type
+	if desiredType == "" {
+		desiredType = corev1.SecretTypeOpaque
+	}
+	if existing.Type != desiredType {
+		return false
+	}
+
+	desiredData := make(map[string][]byte, len(desired.Data)+len(desired.StringData))
+	for k, v := range desired.Data {
+		desiredData[k] = v
+	}
+	for k, v := range desired.StringData {
+		desiredData[k] = []byte(v)
+	}
+
+	return equality.Semantic.DeepEqual(existing.Data, desiredData) &&
+		equality.Semantic.DeepEqual(existing.Labels, desired.Labels) &&
+		equality.Semantic.DeepEqual(existing.Annotations, desired.Annotations)
 }
 
 func resolveInputResource(ref sg2v1alpha1.InputResourceRef, namespace string, inputResources map[string]interface{}) (unstructured.Unstructured, error) {

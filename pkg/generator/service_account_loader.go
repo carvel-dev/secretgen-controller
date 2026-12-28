@@ -21,6 +21,12 @@ type TokenManager interface {
 	GetServiceAccountToken(ctx context.Context, namespace, name string, tr *authv1.TokenRequest) (*authv1.TokenRequest, error)
 }
 
+// TokenInvalidator is implemented by TokenManagers that cache tokens and can
+// drop a cached token on request.
+type TokenInvalidator interface {
+	Invalidate(namespace, name string)
+}
+
 // ServiceAccountLoader allows the construction of a k8s client from a Service Account
 type ServiceAccountLoader struct {
 	// Ensures a valid token for a ServiceAccount is available.
@@ -40,6 +46,14 @@ func (s *ServiceAccountLoader) Client(ctx context.Context, saName, saNamespace s
 	}
 
 	return client.New(config, client.Options{})
+}
+
+// InvalidateToken drops the cached token for a Service Account, if the token
+// manager caches tokens, so the next Client call requests a new one.
+func (s *ServiceAccountLoader) InvalidateToken(saName, saNamespace string) {
+	if inv, ok := s.tokenManager.(TokenInvalidator); ok {
+		inv.Invalidate(saNamespace, saName)
+	}
 }
 
 func (s *ServiceAccountLoader) restConfig(ctx context.Context, saName, saNamespace string) (*rest.Config, error) {

@@ -28,6 +28,14 @@ const (
 	maxTTL    = 2 * time.Hour
 	gcPeriod  = time.Hour * 24
 	maxJitter = 10 * time.Second
+
+	// refreshLifetimeFraction is the share of a token's lifetime after which
+	// it is replaced. The kubelet uses the same value for projected tokens.
+	refreshLifetimeFraction = 0.8
+	// minRemainingLifetime is a floor: a token with less than this left is
+	// replaced whatever its lifetime, so a client built from it does not
+	// expire in the middle of a reconcile.
+	minRemainingLifetime = 2 * time.Minute
 )
 
 var _ generator.TokenManager = &Manager{}
@@ -37,9 +45,6 @@ func NewManager(c clientset.Interface, log logr.Logger) *Manager {
 	m := &Manager{
 		getToken: func(ctx context.Context, name, namespace string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error) {
 			return c.CoreV1().ServiceAccounts(namespace).CreateToken(ctx, name, tr, metav1.CreateOptions{})
-		},
-		reviewToken: func(ctx context.Context, tr *authenticationv1.TokenReview) (*authenticationv1.TokenReview, error) {
-			return c.AuthenticationV1().TokenReviews().Create(ctx, tr, metav1.CreateOptions{})
 		},
 		cache: make(map[string]*authenticationv1.TokenRequest),
 		clock: clock.RealClock{},
@@ -57,9 +62,8 @@ type Manager struct {
 	cache      map[string]*authenticationv1.TokenRequest
 
 	// mocked for testing
-	getToken    func(ctx context.Context, name, namespace string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error)
-	reviewToken func(ctx context.Context, tr *authenticationv1.TokenReview) (*authenticationv1.TokenReview, error)
-	clock       clock.Clock
+	getToken func(ctx context.Context, name, namespace string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error)
+	clock    clock.Clock
 
 	log logr.Logger
 }
@@ -73,11 +77,11 @@ type Manager struct {
 // * If refresh fails and the old token is still valid, log an error and return the old token.
 // * If refresh fails and the old token is no longer valid, return an error
 func (m *Manager) GetServiceAccountToken(ctx context.Context, namespace, name string, tr *authenticationv1.TokenRequest) (*authenticationv1.TokenRequest, error) {
-	key := fmt.Sprintf("%q/%q", name, namespace)
+	key := cacheKey(namespace, name)
 
 	ctr, ok := m.get(key)
 
-	if ok && !m.requiresRefresh(ctx, ctr) {
+	if ok && !m.requiresRefresh(ctr) {
 		return ctr, nil
 	}
 
@@ -96,6 +100,19 @@ func (m *Manager) GetServiceAccountToken(ctx context.Context, namespace, name st
 
 	m.set(key, tr)
 	return tr, nil
+}
+
+// Invalidate drops the cached token for a service account, so that the next
+// GetServiceAccountToken call requests a new one. It should be called when the
+// API server rejects a cached token, e.g. because the service account was recreated.
+func (m *Manager) Invalidate(namespace, name string) {
+	m.cacheMutex.Lock()
+	defer m.cacheMutex.Unlock()
+	delete(m.cache, cacheKey(namespace, name))
+}
+
+func cacheKey(namespace, name string) string {
+	return fmt.Sprintf("%q/%q", name, namespace)
 }
 
 func (m *Manager) cleanup() {
@@ -125,14 +142,17 @@ func (m *Manager) expired(t *authenticationv1.TokenRequest) bool {
 	return m.clock.Now().After(t.Status.ExpirationTimestamp.Time)
 }
 
-// requiresRefresh returns true if the token is older half of it's maxTTL
-func (m *Manager) requiresRefresh(ctx context.Context, tr *authenticationv1.TokenRequest) bool {
-	review, err := m.reviewToken(ctx, &authenticationv1.TokenReview{
-		Spec: authenticationv1.TokenReviewSpec{
-			Token: tr.Status.Token,
-		},
-	})
-	if err != nil || !review.Status.Authenticated {
+// requiresRefresh returns true if the token has used up refreshLifetimeFraction
+// of its lifetime, is older than maxTTL, or is about to expire.
+//
+// It relies on the expiration returned by the TokenRequest API and makes no API
+// calls, since it runs on every reconcile. A token that is revoked before it
+// expires is handled by Invalidate.
+func (m *Manager) requiresRefresh(tr *authenticationv1.TokenRequest) bool {
+	now := m.clock.Now()
+	exp := tr.Status.ExpirationTimestamp.Time
+
+	if !now.Before(exp.Add(-minRemainingLifetime)) {
 		return true
 	}
 
@@ -142,15 +162,13 @@ func (m *Manager) requiresRefresh(ctx context.Context, tr *authenticationv1.Toke
 		m.log.Info("Expiration seconds was nil for token request", "tokenRequest", cpy)
 		return false
 	}
-	now := m.clock.Now()
-	exp := tr.Status.ExpirationTimestamp.Time
-	iat := exp.Add(-1 * time.Duration(*tr.Spec.ExpirationSeconds) * time.Second)
+	lifetime := time.Duration(*tr.Spec.ExpirationSeconds) * time.Second
+	iat := exp.Add(-lifetime)
 
-	jitter := time.Duration(rand.Float64()*maxJitter.Seconds()) * time.Second
+	jitter := time.Duration(rand.Float64() * float64(maxJitter))
 	if now.After(iat.Add(maxTTL - jitter)) {
 		return true
 	}
 
-	// Require a refresh if within 50% of the TTL plus a jitter from the expiration time.
-	return now.After(exp.Add(-1*time.Duration((*tr.Spec.ExpirationSeconds*50)/100)*time.Second - jitter))
+	return now.After(iat.Add(time.Duration(float64(lifetime)*refreshLifetimeFraction) - jitter))
 }
