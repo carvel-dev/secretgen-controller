@@ -39,14 +39,29 @@ var (
 	// Version of secretgen-controller is set via ldflags at build-time from most recent git tag
 	Version = "develop"
 
-	log                = logf.Log.WithName("sg")
-	ctrlNamespace      = ""
-	metricsBindAddress = ""
+	log                      = logf.Log.WithName("sg")
+	ctrlNamespace            = ""
+	metricsBindAddress       = ""
+	secretTemplateSyncPeriod = generator.DefaultSecretTemplateSyncPeriod
 )
 
+// bindFlags registers the controller's command-line flags on fs.
+func bindFlags(fs *flag.FlagSet) {
+	fs.StringVar(&ctrlNamespace, "namespace", "", "Namespace to watch (must be lowercase RFC 1123 DNS label)")
+	fs.StringVar(&metricsBindAddress, "metrics-bind-address", ":8080", "Address for metrics server. If 0, then metrics server doesnt listen on any port.")
+	fs.DurationVar(&secretTemplateSyncPeriod, "secret-template-sync-period", generator.DefaultSecretTemplateSyncPeriod,
+		"How often to re-evaluate SecretTemplates that read their inputs with a service account. Those inputs are not watched, so this bounds how long an input change takes to reach the generated Secret (e.g. 30s, 5m).")
+}
+
+func validateSyncPeriod(d time.Duration) error {
+	if d <= 0 {
+		return fmt.Errorf("must be greater than 0, got %s", d)
+	}
+	return nil
+}
+
 func main() {
-	flag.StringVar(&ctrlNamespace, "namespace", "", "Namespace to watch (must be lowercase RFC 1123 DNS label)")
-	flag.StringVar(&metricsBindAddress, "metrics-bind-address", ":8080", "Address for metrics server. If 0, then metrics server doesnt listen on any port.")
+	bindFlags(flag.CommandLine)
 	flag.Parse()
 
 	logf.SetLogger(zap.New(zap.UseDevMode(false)))
@@ -55,6 +70,7 @@ func main() {
 	var err error
 	ctrlNamespace, err = normalizeNamespace(ctrlNamespace)
 	exitIfErr(entryLog, "invalid namespace flag", err)
+	exitIfErr(entryLog, "invalid secret-template-sync-period flag", validateSyncPeriod(secretTemplateSyncPeriod))
 
 	entryLog.Info("secretgen-controller", "version", Version)
 
@@ -102,7 +118,8 @@ func main() {
 
 	// Set SecretTemplate's maximum exponential to reduce reconcile time for inputresource errors
 	rateLimiter := workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](100*time.Millisecond, 120*time.Second)
-	secretTemplateReconciler := generator.NewSecretTemplateReconciler(mgr.GetClient(), saLoader, tracker.NewTracker(), log.WithName("template"))
+	secretTemplateReconciler := generator.NewSecretTemplateReconciler(mgr.GetClient(), saLoader, tracker.NewTracker(), log.WithName("template"),
+		generator.WithSyncPeriod(secretTemplateSyncPeriod))
 	exitIfErr(entryLog, "registering", registerCtrlWithRateLimiter("template", mgr, secretTemplateReconciler, rateLimiter))
 
 	{
