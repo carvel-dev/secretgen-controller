@@ -48,6 +48,17 @@ func TestPasswordReconciler_Generate(t *testing.T) {
 		}
 	})
 
+	t.Run("picks whole characters from symbolCharSet", func(t *testing.T) {
+		pw, err := r.generate(&sgv1alpha1.Password{Spec: sgv1alpha1.PasswordSpec{Length: 40, Symbols: 40, SymbolCharSet: "\u00a3\u20ac"}})
+		require.NoError(t, err)
+		assert.Regexp(t, "^[\u00a3\u20ac]{40}$", pw)
+	})
+
+	t.Run("rejects empty symbolCharSet when symbols are requested", func(t *testing.T) {
+		_, err := r.generate(&sgv1alpha1.Password{Spec: sgv1alpha1.PasswordSpec{Length: 40, Symbols: 1}})
+		require.ErrorContains(t, err, "expected character set to be non-empty")
+	})
+
 	t.Run("rejects negative values", func(t *testing.T) {
 		_, err := r.generate(&sgv1alpha1.Password{Spec: sgv1alpha1.PasswordSpec{Length: 40, Digits: -1}})
 		require.Error(t, err)

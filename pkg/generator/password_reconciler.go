@@ -195,11 +195,15 @@ func (r *PasswordReconciler) generate(password *sgv1alpha1.Password) (string, er
 }
 
 func randomElement(s string) (string, error) {
-	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(s))))
+	chars := []rune(s)
+	if len(chars) == 0 {
+		return "", fmt.Errorf("expected character set to be non-empty")
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(len(chars))))
 	if err != nil {
 		return "", err
 	}
-	return string(s[n.Int64()]), nil
+	return string(chars[n.Int64()]), nil
 }
 
 func localCryptoShuffle(n int, swap func(i, j int)) {
