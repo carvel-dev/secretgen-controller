@@ -5,6 +5,7 @@ package sharing
 
 import (
 	"context"
+	"maps"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -41,7 +42,7 @@ func nsHasExclusionAnnotation(ns corev1.Namespace) bool {
 }
 
 // enqueueDueToNamespaceChange is a custom handler that is optimized for tracking
-// Namespace annotation change events. It tries to result in minimum number of
+// Namespace label and annotation change events. It tries to result in minimum number of
 // Secret reconcile requests. Used in both SecretImport and Secret Reconcilers.
 type enqueueDueToNamespaceChange struct {
 	ToRequests handler.MapFunc
@@ -52,12 +53,13 @@ type enqueueDueToNamespaceChange struct {
 func (e *enqueueDueToNamespaceChange) Create(_ context.Context, _ event.CreateEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 }
 
-// Update checks whether the exclusion annotation has been added or removed and then queues the secrets in that namespace
+// Update queues the secrets in that namespace when its labels or annotations have changed, since they decide
+// whether the namespace is excluded from wildcard matches and whether it matches dangerousToNamespacesSelector of a SecretExport
 func (e *enqueueDueToNamespaceChange) Update(ctx context.Context, evt event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	typedNsOld, okOld := evt.ObjectOld.(*corev1.Namespace)
 	typedNsNew, okNew := evt.ObjectNew.(*corev1.Namespace)
-	if okOld && okNew && (nsHasExclusionAnnotation(*typedNsOld) == nsHasExclusionAnnotation(*typedNsNew)) {
-		return // Skip when exclusion annotation did not change
+	if okOld && okNew && maps.Equal(typedNsOld.Labels, typedNsNew.Labels) && maps.Equal(typedNsOld.Annotations, typedNsNew.Annotations) {
+		return // Skip when labels and annotations did not change
 	}
 
 	e.mapAndEnqueue(ctx, q, evt.ObjectNew)
