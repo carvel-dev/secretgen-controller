@@ -125,14 +125,19 @@ func (m *Manager) expired(t *authenticationv1.TokenRequest) bool {
 	return m.clock.Now().After(t.Status.ExpirationTimestamp.Time)
 }
 
-// requiresRefresh returns true if the token is older half of it's maxTTL
+// requiresRefresh returns true if the token is rejected by the API server
+// or is older half of it's maxTTL
 func (m *Manager) requiresRefresh(ctx context.Context, tr *authenticationv1.TokenRequest) bool {
 	review, err := m.reviewToken(ctx, &authenticationv1.TokenReview{
 		Spec: authenticationv1.TokenReviewSpec{
 			Token: tr.Status.Token,
 		},
 	})
-	if err != nil || !review.Status.Authenticated {
+	switch {
+	case err != nil:
+		// The review says nothing about the token, so go by its age below.
+		m.log.Error(err, "review token")
+	case !review.Status.Authenticated:
 		return true
 	}
 
